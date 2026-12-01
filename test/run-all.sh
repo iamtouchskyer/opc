@@ -2,6 +2,12 @@
 # Run all OPC test files
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Git hooks pass repository-local settings that would redirect fixture Git commands.
+while IFS= read -r git_variable; do
+  unset "$git_variable"
+done < <(git rev-parse --local-env-vars)
+
 TOTAL_PASS=0
 TOTAL_FAIL=0
 
