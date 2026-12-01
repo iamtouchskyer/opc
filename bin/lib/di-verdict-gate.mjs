@@ -1,5 +1,8 @@
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const VISUAL_REVIEW_INPUT = "visual-review.json";
 
 function upstreamEntries(state, template, currentNode) {
   let lastGateIdx = -1;
@@ -56,19 +59,56 @@ function verdictReason(entry, verdict) {
   return null;
 }
 
+function reviewInputsMatch(runDir, evidence) {
+  if (!Array.isArray(evidence?.captures) || evidence.captures.length !== 2) return false;
+  try {
+    const manifest = readFileSync(join(runDir, VISUAL_REVIEW_INPUT));
+    if (sha256(manifest) !== evidence.manifestSha256) return false;
+    const spec = JSON.parse(manifest);
+    if (spec?.stage !== "concept" && spec?.stage !== "implementation") return false;
+    const inputs = spec.stage === "concept" ? [spec.baselineImage, spec.conceptImage]
+      : [spec.conceptImage, spec.renderedImage];
+    return inputs.every((input, index) => {
+      if (typeof input !== "string" || !input) return false;
+      const capture = evidence.captures[index];
+      const path = resolve(runDir, input);
+      return path === capture?.path && statSync(path).isFile()
+        && sha256(readFileSync(path)) === capture.sha256;
+    });
+  } catch {
+    return false;
+  }
+}
+
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 export function collectDiVerdictReasons(dir, state, template, currentNode) {
   const reasons = [];
   const entries = latestRunEntries(upstreamEntries(state, template, currentNode));
   for (const entry of entries) {
-    const path = join(dir, "nodes", entry.nodeId, entry.runId, "ext-design-intelligence", "verdict.json");
-    if (!existsSync(path)) continue;
+    const runDir = join(dir, "nodes", entry.nodeId, entry.runId);
+    const staged = existsSync(join(runDir, VISUAL_REVIEW_INPUT));
+    const path = join(runDir, "ext-design-intelligence", "verdict.json");
+    if (!existsSync(path)) {
+      if (staged) reasons.push(`DI visual review verdict missing in ${entry.nodeId}/${entry.runId}`);
+      continue;
+    }
     const loaded = readVerdict(path);
     if (loaded.error) {
       reasons.push(`DI verdict unreadable in ${entry.nodeId}/${entry.runId} — fail-closed`);
       continue;
     }
-    const reason = verdictReason(entry, loaded.data || {});
-    if (reason) reasons.push(reason);
+    const verdict = loaded.data || {};
+    const reason = verdictReason(entry, verdict);
+    if (reason) {
+      reasons.push(reason);
+    } else if ((staged || verdict.visualReview)
+        && (verdict.pass !== true || verdict.recommendation !== "PASS"
+            || !reviewInputsMatch(runDir, verdict.visualReview))) {
+      reasons.push(`DI visual review inputs unverified or changed in ${entry.nodeId}/${entry.runId}`);
+    }
   }
   return reasons;
 }
