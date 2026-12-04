@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type (use 'none' to publish the current package.json version)"
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - none
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+
+      - name: Configure git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Run full test suite
+        run: bash test/run-all.sh
+
+      - name: Bump version
+        id: bump
+        run: |
+          if [ "${{ inputs.bump }}" != "none" ]; then
+            npm version ${{ inputs.bump }} --no-git-tag-version
+          fi
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and tag
+        if: inputs.bump != 'none'
+        run: |
+          VERSION=${{ steps.bump.outputs.version }}
+          git add package.json
+          git commit -m "release: v${VERSION}"
+          git tag "v${VERSION}"
+          git push origin main --tags
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${{ steps.bump.outputs.version }}
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "GitHub Release v${VERSION} already exists; skipping."
+            exit 0
+          fi
+          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^v${VERSION}$" | head -1)
+          if [ -z "$PREV_TAG" ]; then
+            NOTES=$(git log --oneline --no-decorate HEAD | head -20)
+          else
+            NOTES=$(git log --oneline --no-decorate "${PREV_TAG}..v${VERSION}" | head -20)
+          fi
+          printf '%s\n' "$NOTES" > /tmp/release-notes.txt
+          gh release create "v${VERSION}" \
+            --title "v${VERSION}" \
+            --notes-file /tmp/release-notes.txt
+
+      - name: Publish to npm
+        # --provenance requires a granular npm token with provenance enabled;
+        # classic NPM_TOKEN secrets 404 on it. Re-add only with a granular token.
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::NPM_TOKEN secret is not configured in repository settings."
+            exit 1
+          fi
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
