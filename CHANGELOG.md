@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.12.0 — single-flow Mission Gate + gate hardening (2026-12-04)
+
+Two merged contributions from @WdBlink (#36, #38) plus verification gate hardening.
+Minor bump: new opt-in `--mission` workflow and `opc-harness mission` command surface.
+
+- **Single-flow Mission Gate (`#36`, closes `#34`)**: opt-in `--mission <contract.json>`
+  mode and `opc-harness mission <status|evidence|pause|decide|accept>` commands
+  isolated in `mission-gate.mjs`, `mission-evidence.mjs`, and `mission-commands.mjs`.
+  Bounds repair cycles and time appetite, validates cold reviewer evidence bindings
+  against working tree + session artifacts, and requires explicit outcome acceptance
+  before finalization. Ordinary non-Mission flows are unchanged.
+- **Test failure recovery routes (`#38`, closes `#37`)**: adds `test-execute: FAIL -> brief`
+  to `build-verify` and `full-stack` so harness-owned nonzero `testCommand` exits have
+  a legal replanning path without relabeling the sealed `FAIL` verdict.
+- **Verification & visual gate hardening**:
+  - Register run artifacts via `artifact-registry@1` in flow templates (`952da10`).
+  - Reject false-green verification evidence in eval parser and test-result gate (`c1e7475`).
+  - Reject missing and stale staged visual reviews at gates (`8a66917`).
+  - Isolate fixture repositories from Git hook state in `test/run-all.sh` (`bed68ff`).
+
 ## v0.11.0 — model routing + ownership kill switch (2026-09-08)
 
 Two merged contributions from @WdBlink (#31, #33) plus contract follow-ups.
