@@ -6,6 +6,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { checkStructuredResults } from "./flow-transition.mjs";
+import { completeTestPlan as COMPLETE_TEST_PLAN } from "./flow-core.test-helpers.mjs";
 
 const TMPBASE = join(os.homedir(), ".opc", "sessions", `ft-gates-test-${Date.now()}`);
 const HARNESS = join(dirname(fileURLToPath(import.meta.url)), "..", "opc-harness.mjs");
@@ -104,35 +105,6 @@ function createTestDesignSession(name, testPlan) {
   }, null, 2));
   return dir;
 }
-
-const COMPLETE_TEST_PLAN = `
-# Test Plan
-
-## Unit smoke
-Run npm test for unit coverage.
-Cover module smoke behavior.
-Assert basic render success.
-
-## Contract edge case
-Validate schema boundaries.
-Cover invalid input.
-Assert error code stability.
-
-## Integration e2e flow
-Run playwright test through the workflow.
-Cover multi-step happy path.
-Assert persisted state.
-
-## UI visual accessibility
-Capture screenshot at desktop and mobile viewport.
-Check responsive layout.
-Run a11y smoke checks.
-
-## Tier baseline polish
-Check typography hierarchy.
-Check navigation affordance.
-Check dark mode baseline.
-`;
 
 const OUT_OF_RANGE_ANCHOR_PLAN = `
 ${COMPLETE_TEST_PLAN}

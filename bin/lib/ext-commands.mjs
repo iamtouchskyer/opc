@@ -3,7 +3,7 @@
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, cpSync, mkdtempSync, rmSync, lstatSync, statSync, realpathSync, mkdirSync, copyFileSync } from "fs";
 import { tmpdir } from "os";
-import { basename, join, resolve } from "path";
+import { basename, join, relative, resolve } from "path";
 import { loadExtensions, firePromptAppend, fireVerdictAppend, fireExecuteRun, fireArtifactEmit, fireNodePreflight, readFailureReportState, writeFailureReport, saveRegistryCache, normalizeHook, lintCapability, enforceStrictMode, participatingExtensions } from "./extensions.mjs";
 import { getFlag, atomicWriteSync, resolveDir, resolveDirReadOnly } from "./util.mjs";
 import { resolveFlowTemplate } from "./flow-templates.mjs";
@@ -13,6 +13,9 @@ import { readCumulativeFindingsAppend } from "./cumulative-findings.mjs";
 import { compareRunIds } from "./run-id.mjs";
 import { resolveCurrentRun } from "./runaway-guard.mjs";
 import { assertFlowMutable } from "./flow-state-guard.mjs";
+import { handshakeProjectionErrors, parseHandshakeFile } from "./flow-evidence.mjs";
+import { readExtensionHandshake, writeExtensionHandshake } from "./flow-handshake-extension.mjs";
+import { lockFile } from "./file-lock.mjs";
 
 // ─── Shared helpers ──────────────────────────────────────────────
 //
@@ -137,10 +140,13 @@ export function writePromptExtensionProvenance(runDir, context, extensionsApplie
   }
 
   const sidecarPath = join(runDir, "prompt-extensions.json");
-  const handshakePath = join(runDir, "handshake.json");
   const handshake = validatePromptProvenanceInputs(runDir, context);
   if (extensionsApplied.length === 0 && Object.keys(handshake).length === 0) return null;
 
+  const canonicalPath = join(runDir, "..", "handshake.json");
+  const canonical = parseHandshakeFile(canonicalPath).data;
+  const updateCanonical = canonical?.runId === runId && Array.isArray(handshake.artifacts) &&
+    handshakeProjectionErrors(canonical, handshake, runId).length === 0;
   const sidecar = {
     version: 1,
     generatedAt: new Date().toISOString(),
@@ -149,13 +155,13 @@ export function writePromptExtensionProvenance(runDir, context, extensionsApplie
     extensionsApplied: extensionsApplied.slice(),
   };
   atomicWriteSync(sidecarPath, JSON.stringify(sidecar, null, 2) + "\n");
-  atomicWriteSync(handshakePath, JSON.stringify({
-    ...handshake,
+  const provenance = {
     nodeId,
     ...(context.nodeType ? { nodeType: context.nodeType } : {}),
     runId,
-    extensionsApplied: extensionsApplied.slice(),
-  }, null, 2) + "\n");
+    extensionsApplied: sidecar.extensionsApplied,
+  };
+  writeExtensionHandshake(runDir, { ...handshake, ...provenance }, updateCanonical ? canonical : null);
   return sidecarPath;
 }
 
@@ -606,60 +612,7 @@ export async function cmdExtensionVerdict(args) {
     return;
   }
 
-  const node = getFlag(args, "node");
-  const dir = resolveDirReadOnly(args);
-
-  if (!node) {
-    console.error("Usage: opc-harness extension-verdict --node <id> --dir <harness-dir>");
-    process.exit(1);
-  }
-
-  const config = loadOpcConfig(dir);
-  Object.assign(config, parseBypassArgs(args), { flowDir: dir });
-  const task = readTaskFromAC(dir);
-  const runDir = resolveSelectedRunDir(dir, node, "extension-verdict");
-
-  const devServerUrl = getFlag(args, "dev-server") || process.env.DEV_SERVER_URL || config.devServerUrl || "";
-  const context = resolveNodeExtensionContext(dir, node, args, {
-    role: "evaluator",
-    task,
-    runDir,
-    devServerUrl,
-  });
-  const { nodeCapabilities } = context;
-
-  // Existing canonical provenance is a trust boundary. Missing is allowed;
-  // malformed bytes fail closed and are never replaced with a fresh object.
-  const handshakePath = join(runDir, "handshake.json");
-  let handshake;
-  try {
-    handshake = prevalidateLifecycleEvidence(runDir, context);
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-    return;
-  }
-
-  let registry;
-  try {
-    registry = await loadExtensions(config);
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
-  }
-
-  await fireVerdictAppend(registry, context);
-
-  // Stamp extensionsApplied into the run dir's handshake.json
-  const appliedExtensions = participatingExtensions(registry, context, ["verdict.append"]);
-  handshake.extensionsApplied = appliedExtensions;
-  atomicWriteSync(handshakePath, JSON.stringify(handshake, null, 2));
-
-  console.log(JSON.stringify({ ok: true, node, runDir, extensionsApplied: appliedExtensions, nodeCapabilities }));
-
-  // Strict mode: after eval-extensions.md and writeFailureReport have run
-  // (inside fireVerdictAppend), exit non-zero if any failures recorded.
-  enforceStrictMode(registry);
+  await runHandshakeExtension(args, "extension-verdict");
 }
 
 // ─── extension-artifact ──────────────────────────────────────────
@@ -679,79 +632,76 @@ export async function cmdExtensionArtifact(args) {
     return;
   }
 
+  await runHandshakeExtension(args, "extension-artifact");
+}
+
+async function runHandshakeExtension(args, command) {
   const node = getFlag(args, "node");
-  const dir = resolveDirReadOnly(args);
-
   if (!node) {
-    console.error("Usage: opc-harness extension-artifact --node <id> --dir <harness-dir>");
+    console.error(`Usage: opc-harness ${command} --node <id> --dir <harness-dir>`);
     process.exit(1);
+    return;
   }
-
-  const config = loadOpcConfig(dir);
-  Object.assign(config, parseBypassArgs(args), { flowDir: dir });
-  const task = readTaskFromAC(dir);
-  const runDir = resolveSelectedRunDir(dir, node, "extension-artifact");
-
-  const devServerUrl = getFlag(args, "dev-server") || process.env.DEV_SERVER_URL || config.devServerUrl || "";
-  const context = resolveNodeExtensionContext(dir, node, args, {
-    role: "executor",
-    task,
-    runDir,
-    devServerUrl,
-  });
-  const { nodeCapabilities } = context;
-
-  // Read before running side-effectful hooks so malformed canonical provenance
-  // cannot be laundered by a later handshake rewrite.
-  const handshakePath = join(runDir, "handshake.json");
-  let handshake;
+  const dir = resolveDirReadOnly(args);
+  let result;
   try {
-    handshake = prevalidateLifecycleEvidence(runDir, context);
+    resolveSelectedRunDir(dir, node, command);
+    const lock = lockFile(join(dir, "flow-state.json"), { command });
+    if (!lock.acquired) throw new Error(`${command}: could not acquire flow-state lock`);
+    try {
+      result = await updateExtensionEvidence(args, command, dir, node);
+    } finally {
+      lock.release();
+    }
   } catch (error) {
     console.error(error.message);
     process.exit(1);
     return;
   }
-
-  let registry;
-  try {
-    registry = await loadExtensions(config);
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
-  }
-
-  const executeResults = await fireExecuteRun(registry, context);
-  const emitted = await fireArtifactEmit(registry, context);
-
-  // Always write failure report — U1.6 wires this into the orchestrator hook
-  // path so that execute/artifact-hook crashes are observable even without a
-  // subsequent verdict phase.
-  writeFailureReport(registry, runDir);
-
-  // Merge ext-artifact entries into handshake.artifacts[] (dedup by path)
-  if (!Array.isArray(handshake.artifacts)) handshake.artifacts = [];
-  const seen = new Set(handshake.artifacts.map(a => (a && a.path) || null).filter(Boolean));
-  for (const a of emitted) {
-    if (!seen.has(a.path)) { handshake.artifacts.push(a); seen.add(a.path); }
-  }
-  const appliedExtensions = participatingExtensions(registry, context, ["execute.run", "artifact.emit"]);
-  handshake.extensionsApplied = appliedExtensions;
-  atomicWriteSync(handshakePath, JSON.stringify(handshake, null, 2));
-
-  console.log(JSON.stringify({
-    ok: true,
-    node,
-    runDir,
-    extensionsApplied: appliedExtensions,
-    nodeCapabilities,
-    executeRunCount: executeResults.length,
-    emitted,
-  }));
-
-  // Strict mode: after writeFailureReport + handshake merge, exit non-zero
-  // if any failures recorded (preserves isolation, signals to CI).
+  const { registry, ...output } = result;
+  console.log(JSON.stringify(output));
   enforceStrictMode(registry);
+}
+
+async function updateExtensionEvidence(args, command, dir, node) {
+  const runDir = resolveSelectedRunDir(dir, node, command);
+  const config = loadOpcConfig(dir);
+  Object.assign(config, parseBypassArgs(args), { flowDir: dir });
+  const artifactCommand = command === "extension-artifact";
+  const context = resolveNodeExtensionContext(dir, node, args, {
+    role: artifactCommand ? "executor" : "evaluator",
+    task: readTaskFromAC(dir),
+    runDir,
+    devServerUrl: getFlag(args, "dev-server") || process.env.DEV_SERVER_URL || config.devServerUrl || "",
+  });
+  const exact = prevalidateLifecycleEvidence(runDir, context);
+  const canonical = readExtensionHandshake(runDir, node, exact);
+  const registry = await loadExtensions(config);
+  const output = { ok: true, node, runDir, nodeCapabilities: context.nodeCapabilities };
+
+  if (artifactCommand) {
+    const results = await fireExecuteRun(registry, context);
+    const emitted = await fireArtifactEmit(registry, context);
+    writeFailureReport(registry, runDir);
+
+    if (!Array.isArray(exact.artifacts)) exact.artifacts = [];
+    const seen = new Set(exact.artifacts.map((artifact) => artifact?.path));
+    for (const artifact of emitted) {
+      const path = relative(runDir, artifact.path);
+      if (seen.has(path) || seen.has(artifact.path)) continue;
+      exact.artifacts.push({ ...artifact, path });
+      seen.add(path);
+    }
+    output.executeRunCount = results.length;
+    output.emitted = emitted;
+  } else {
+    await fireVerdictAppend(registry, context);
+  }
+
+  exact.extensionsApplied = participatingExtensions(registry, context,
+    artifactCommand ? ["execute.run", "artifact.emit"] : ["verdict.append"]);
+  writeExtensionHandshake(runDir, exact, canonical);
+  return { ...output, extensionsApplied: exact.extensionsApplied, registry };
 }
 
 // ─── node-preflight ─────────────────────────────────────────────

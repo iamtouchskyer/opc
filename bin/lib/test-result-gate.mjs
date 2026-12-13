@@ -108,6 +108,9 @@ function ledgerReason(handshakeProv, context) {
   if (event.sourceRunId !== handshakeProv.sourceRunId) return "ledger source run mismatch";
   if (event.commandHash !== handshakeProv.commandHash) return "ledger command hash mismatch";
   if (event.sourcePlanHash !== handshakeProv.sourcePlanHash) return "ledger source plan hash mismatch";
+  if (event.sourceSnapshotHash && event.sourceSnapshotHash !== context.expectedSourceSnapshotHash) {
+    return `source test-command snapshot missing or changed for '${event.sourceNode}/${event.sourceRunId}'`;
+  }
   if (event.resultHash !== handshakeProv.resultHash) return "ledger result hash mismatch";
   if (event.resultPath !== resultPath) return "ledger result path mismatch";
   return null;
@@ -168,10 +171,11 @@ function publicProvenanceReason(resultProv, handshakeProv, context) {
   if (resultProv.sourceRunId !== handshakeProv.sourceRunId) return "test-result and handshake source run differ";
   if (resultProv.executionActor !== "opc-harness:test-command") return "test-result execution actor mismatch";
   if (handshakeProv.executionActor !== "opc-harness:test-command") return "handshake execution actor mismatch";
-  if (typeof context.expectedCommandHash !== "string" || resultProv.commandHash !== context.expectedCommandHash) return "source testCommand hash mismatch";
+  if (typeof context.expectedCommandHash !== "string") return `source testCommand hash missing for '${handshakeProv.sourceNode}/${handshakeProv.sourceRunId}'`;
+  if (resultProv.commandHash !== context.expectedCommandHash) return "source testCommand hash mismatch";
   if (typeof handshakeProv.sourcePlanHash !== "string" || !handshakeProv.sourcePlanHash) return "handshake source test-plan hash missing";
   if (typeof resultProv.sourcePlanHash !== "string" || !resultProv.sourcePlanHash) return "test-result source test-plan hash missing";
-  if (typeof context.expectedSourcePlanHash !== "string") return "source test-plan hash missing";
+  if (typeof context.expectedSourcePlanHash !== "string") return `source test-plan hash missing for '${handshakeProv.sourceNode}/${handshakeProv.sourceRunId}'`;
   if (resultProv.sourcePlanHash !== context.expectedSourcePlanHash) return "test-result source test-plan hash mismatch";
   if (handshakeProv.sourcePlanHash !== context.expectedSourcePlanHash) return "handshake source test-plan hash mismatch";
   if (!hasResultIntegrity(handshakeProv, context)) return "result hash mismatch";

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { TEST_LAYERS, TEST_LAYER_KEYWORDS } from "./tier-baselines.mjs";
 import { compareRunIds } from "./run-id.mjs";
 
@@ -23,6 +23,13 @@ function runDirFor(nodeDir, runId) {
   return existsSync(dir) ? dir : null;
 }
 
+export function planPathFromHandshake(nodeDir, handshake) {
+  if (!Array.isArray(handshake?.artifacts)) return null;
+  const artifact = handshake.artifacts.find((a) => a?.type === "test-plan" &&
+    typeof a.path === "string" && basename(a.path).toLowerCase() !== "test-execution.json");
+  return artifact ? join(nodeDir, artifact.path) : null;
+}
+
 function findPlanPath(dir, nodeId, runId = null) {
   const nodeDir = join(dir, "nodes", nodeId);
   const runDir = runId ? runDirFor(nodeDir, runId) : latestRunDir(nodeDir);
@@ -39,10 +46,7 @@ function findPlanPath(dir, nodeId, runId = null) {
     }
     if (!handshake || typeof handshake !== "object" || Array.isArray(handshake)) return null;
     if (handshake.nodeId !== nodeId || handshake.runId !== runId) return null;
-    const artifact = Array.isArray(handshake.artifacts)
-      ? handshake.artifacts.find(a => a?.type === "test-plan" && typeof a.path === "string")
-      : null;
-    const artifactPath = artifact ? join(nodeDir, artifact.path) : null;
+    const artifactPath = planPathFromHandshake(nodeDir, handshake);
     return artifactPath && existsSync(artifactPath) ? artifactPath : null;
   }
   const nodePlan = join(nodeDir, "test-plan.md");

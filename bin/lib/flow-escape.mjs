@@ -18,6 +18,7 @@ import { evaluateFlowBudget, nodeHasBudgetedExit } from "./flow-budget.mjs";
 import { resolveCurrentRun } from "./runaway-guard.mjs";
 import { stoppedFlowError } from "./flow-state-guard.mjs";
 import { resolveExactRunHandshake } from "./flow-evidence.mjs";
+import { writeHandshakePair } from "./flow-handshake-write.mjs";
 
 // ── Shared state loader ──
 
@@ -121,7 +122,12 @@ export function cmdSkip(args) {
       artifacts: [],
       skipped: true,
     };
-    atomicWriteSync(join(nodeDir, "handshake.json"), JSON.stringify(skipHandshake, null, 2) + "\n");
+    try {
+      writeHandshakePair(join(nodeDir, "handshake.json"), skipHandshake);
+    } catch (error) {
+      console.log(JSON.stringify({ error: `could not write skip handshake: ${error.message}` }));
+      return;
+    }
 
     state.history.push({ nodeId: next, runId, timestamp: new Date().toISOString(), skipped: true });
     state.currentNode = next;

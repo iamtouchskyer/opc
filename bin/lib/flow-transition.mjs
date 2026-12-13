@@ -33,15 +33,18 @@ import { collectDiVerdictReasons } from "./di-verdict-gate.mjs";
 import {
   collectTestCommandBindingReasons,
   executeTestCommand,
-  loadTestCommandSpec,
-  testCommandHash,
 } from "./test-command-execution.mjs";
+import { freezeTestCommandSource, testEvidenceContext } from "./test-command-source.mjs";
 import { collectExtensionStartupReasons } from "./extension-startup-gate.mjs";
 import { collectTestDesignPlanReasons } from "./test-plan-gate.mjs";
 import { readCumulativeFindingsAppend, writeCumulativeFindings } from "./cumulative-findings.mjs";
 import { collectTestResultReasons } from "./test-result-gate.mjs";
 import { stoppedFlowError } from "./flow-state-guard.mjs";
-import { canonicalProjectionErrors, resolveExactRunHandshake, sessionAuthorityErrors } from "./flow-evidence.mjs";
+import {
+  authoritativeEntries, canonicalProjectionErrors, exactArtifactsFromCanonical, handshakeProjectionErrors, isRecordedSkip,
+  NODE_LEVEL_ARTIFACTS, resolveExactRunHandshake, sessionAuthorityErrors,
+} from "./flow-evidence.mjs";
+import { resolveTerminalHandshake, writeHandshakePair } from "./flow-handshake-write.mjs";
 
 function nodeHandshakePath(dir, nodeId, runId = null) {
   const nodeDir = join(dir, "nodes", nodeId);
@@ -67,43 +70,11 @@ function resolveHistoryHandshake(dir, entry, context) {
   return exact;
 }
 
-function strictHistoryEntries(state) {
-  const history = Array.isArray(state.history) ? state.history : [];
-  const entries = [];
-  const seen = new Set();
-  const entryNode = typeof state.entryNode === "string" ? state.entryNode : null;
-  if (entryNode) {
-    entries.push({ nodeId: entryNode, runId: "run_1", legacyInitial: true });
-    seen.add(`${entryNode}\0run_1`);
-  }
-  for (const entry of history) {
-    const key = `${entry?.nodeId || ""}\0${entry?.runId || ""}`;
-    if (seen.has(key)) continue;
-    entries.push(entry);
-    seen.add(key);
-  }
-  return entries;
-}
-
 function mandatoryRoleHint(nodeId) {
   if (/^test[-_]design$/.test(nodeId)) {
     return " For test-design, skeptic-owner reviews test plan completeness, not code quality.";
   }
   return "";
-}
-
-function testEvidenceContext(dir, handshake) {
-  const sourceNode = handshake?.testEvidenceProvenance?.sourceNode;
-  if (!sourceNode) return {};
-  const sourceRunId = handshake?.testEvidenceProvenance?.sourceRunId;
-  if (!/^run_\d+$/.test(sourceRunId || "")) return {};
-  const spec = loadTestCommandSpec(dir, sourceNode, sourceRunId);
-  if (!spec) return {};
-  return {
-    expectedCommandHash: testCommandHash(spec.testCommand),
-    expectedSourcePlanHash: spec.sourcePlanHash,
-    allowVacuousChecks: spec.allowVacuousChecks,
-  };
 }
 
 function runOrdinalArg(runId) {
@@ -133,12 +104,6 @@ function handshakeValidationBaseDir(hsPath, handshake) {
   ) ? parent : dirname(parent);
 }
 
-const NODE_LEVEL_AUTHORITY_ARTIFACTS = new Set([
-  "build-brief.md",
-  "test-plan.md",
-  "test-execution.json",
-]);
-
 function isWithinDir(base, target) {
   const rel = relative(base, target);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
@@ -155,7 +120,7 @@ function strictArtifactPath(hsPath, artifactPath) {
   const runScoped = /^run_\d+$/.test(basename(parent));
   if (runScoped && artifactPath.startsWith("../")) {
     const nodeLevel = artifactPath.slice(3);
-    if (!NODE_LEVEL_AUTHORITY_ARTIFACTS.has(nodeLevel)) {
+    if (!NODE_LEVEL_ARTIFACTS.has(nodeLevel)) {
       return { error: `artifact path '${artifactPath}' escapes run directory` };
     }
     const nodeDir = dirname(parent);
@@ -406,13 +371,13 @@ function collectGateAuthorityReasons(dir, state, template, currentNode) {
       reasons.push(exact.error);
       continue;
     }
-    reasons.push(...collectHandshakeSchemaReasons(dir, template, entry.nodeId, exact.path, exact.data)
+    reasons.push(...collectHandshakeSchemaReasons(state, template, entry.nodeId, exact.path, exact.data)
       .map((reason) => `gate authority check for ${entry.nodeId}: ${reason}`));
   }
   reasons.push(...canonicalProjectionErrors(
     dir,
     state,
-    canonicalProjectionValidator(dir, template),
+    canonicalProjectionValidator(state, template),
     { entries: [...upstreamByNode.values()] },
   ));
   return reasons;
@@ -469,10 +434,11 @@ function collectHandshakeStructuredReasons(dir, nodeId, hsPath, handshake) {
   return reasons;
 }
 
-function collectHandshakeSchemaReasons(dir, template, nodeId, hsPath, handshake) {
+function collectHandshakeSchemaReasons(state, template, nodeId, hsPath, handshake) {
   const reasons = [];
   const { errors } = validateHandshakeData(handshake, {
     checkEvidence: true,
+    recordedSkip: isRecordedSkip(state, template, handshake),
     softEvidence: !!template?.softEvidence,
     baseDir: handshakeValidationBaseDir(hsPath, handshake),
   });
@@ -494,8 +460,8 @@ function collectHandshakeSchemaReasons(dir, template, nodeId, hsPath, handshake)
   return reasons;
 }
 
-function canonicalProjectionValidator(dir, template) {
-  return (data, path, nodeId) => collectHandshakeSchemaReasons(dir, template, nodeId, path, data);
+function canonicalProjectionValidator(state, template) {
+  return (data, path, nodeId) => collectHandshakeSchemaReasons(state, template, nodeId, path, data);
 }
 
 // ─── Step 1.5: Structured result check (extracted for testability) ───
@@ -941,7 +907,10 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
   if (!isGate && toNodeType === "execute" && /^test[-_]execute$/.test(to) && (/^test[-_]design$/.test(from) || /^hotfix$/.test(from))) {
     const sourceNode = /^hotfix$/.test(from) ? "test-design" : from;
     const hotfixSourceEntry = /^hotfix$/.test(from) ? latestHistoryEntryForNode(state, "test-design") : null;
-    const sourceRunId = hotfixSourceEntry ? hotfixSourceEntry.runId : sourceRunForTransition?.runId;
+    let sourceRunId = sourceRunForTransition?.runId;
+    if (sourceNode !== from) {
+      sourceRunId = hotfixSourceEntry ? hotfixSourceEntry.runId : (state.entryNode === sourceNode ? "run_1" : null);
+    }
     if (!/^run_\d+$/.test(sourceRunId || "")) {
       console.log(JSON.stringify({
         allowed: false,
@@ -1168,7 +1137,7 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
     };
     gateHandshakeWrite = {
       path: join(gateDir, "handshake.json"),
-      content: JSON.stringify(gateHandshake, null, 2) + "\n",
+      data: gateHandshake,
     };
   }
 
@@ -1206,7 +1175,6 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
         readVerdictExtensionState(selectedRunDir);
         autoReviewEvidence = {
           selectedRunDir,
-          runHandshakePath,
           runHandshake,
           nodeHandshakePath,
           nodeHandshake,
@@ -1229,6 +1197,16 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
       reason: `cannot reserve run directory 'nodes/${to}/${runId}': ${error.message}`,
     }));
     return;
+  }
+
+  if (testSpecForExecution) {
+    const { sourceNode, sourceRunId } = testSpecForExecution;
+    try {
+      freezeTestCommandSource(dir, sourceNode, sourceRunId, { reuse: /^hotfix$/.test(from) });
+    } catch (error) {
+      console.log(JSON.stringify({ allowed: false, reason: `testCommand source binding failed: ${error.message}` }));
+      return;
+    }
   }
 
   // ── Auto verdictAppend when leaving review node ──
@@ -1263,11 +1241,17 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
           extensionsApplied: appliedExts,
           artifacts,
         };
+        const exactHandshake = {
+          ...autoReviewEvidence.runHandshake,
+          extensionsApplied: appliedExts,
+          artifacts: exactArtifactsFromCanonical(artifacts, nodeHandshake.runId),
+        };
         const { errors: provenanceErrors } = validateHandshakeData(nodeHandshake, {
           checkEvidence: true,
           softEvidence: !!template.softEvidence,
           baseDir: fromNodeDir,
         });
+        provenanceErrors.push(...handshakeProjectionErrors(nodeHandshake, exactHandshake, nodeHandshake.runId));
         for (const artifact of artifacts) {
           if (!/\.json$/i.test(artifact.path)) continue;
           try {
@@ -1285,17 +1269,7 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
           return;
         }
 
-        atomicWriteSync(
-          autoReviewEvidence.nodeHandshakePath,
-          JSON.stringify(nodeHandshake, null, 2) + "\n"
-        );
-        atomicWriteSync(
-          autoReviewEvidence.runHandshakePath,
-          JSON.stringify({
-            ...autoReviewEvidence.runHandshake,
-            extensionsApplied: appliedExts,
-          }, null, 2) + "\n"
-        );
+        writeHandshakePair(autoReviewEvidence.nodeHandshakePath, nodeHandshake, exactHandshake);
       }
     } catch (err) {
       console.log(JSON.stringify({
@@ -1307,8 +1281,12 @@ async function _cmdTransitionLocked(from, to, verdict, flow, dir, template, stat
   }
 
   if (gateHandshakeWrite) {
-    mkdirSync(dirname(gateHandshakeWrite.path), { recursive: true });
-    atomicWriteSync(gateHandshakeWrite.path, gateHandshakeWrite.content);
+    try {
+      writeHandshakePair(gateHandshakeWrite.path, gateHandshakeWrite.data);
+    } catch (error) {
+      console.log(JSON.stringify({ allowed: false, reason: `could not write gate handshake: ${error.message}` }));
+      return;
+    }
   }
 
   state.history.push({ nodeId: to, runId, timestamp: new Date().toISOString() });
@@ -1461,8 +1439,9 @@ export function cmdValidateChain(args) {
       bypassSource = `runtime(${decision.source})`;
     }
   }
-  for (const entry of strictHistoryEntries(state)) {
-    const nd = entry.node || entry.nodeId;
+  const currentRun = resolveCurrentRun(state);
+  for (const entry of authoritativeEntries(state, { includeCurrent: false })) {
+    const nd = entry.nodeId;
     executedPath.push(nd);
 
     const exact = resolveExactRunHandshake(dir, nd, entry.runId);
@@ -1471,11 +1450,11 @@ export function cmdValidateChain(args) {
       continue;
     }
     if (exact.missing || !existsSync(exact.path)) {
-      if (nd === state.currentNode) continue;
+      if (nd === state.currentNode && entry.runId === currentRun?.runId) continue;
       errors.push(`missing handshake for node '${nd}' run '${entry.runId}'`);
       continue;
     }
-    const hsErrors = collectHandshakeSchemaReasons(dir, chainTemplate, nd, exact.path, exact.data);
+    const hsErrors = collectHandshakeSchemaReasons(state, chainTemplate, nd, exact.path, exact.data);
     if (hsErrors.length > 0) {
       errors.push(...hsErrors.map((error) => `${nd}/${entry.runId}: ${error}`));
     }
@@ -1487,7 +1466,7 @@ export function cmdValidateChain(args) {
       errors.push(...collectExtensionProvenanceReasons(dir, chainTemplate, requiredExtensions, nd, exact.data));
     }
   }
-  errors.push(...canonicalProjectionErrors(dir, state, canonicalProjectionValidator(dir, chainTemplate)));
+  errors.push(...canonicalProjectionErrors(dir, state, canonicalProjectionValidator(state, chainTemplate)));
 
   console.log(JSON.stringify({
     valid: errors.length === 0,
@@ -1794,22 +1773,30 @@ export function cmdFinalize(args) {
     }
   }
 
+  const validateCanonical = canonicalProjectionValidator(state, template);
+  const terminalExact = resolveTerminalHandshake(dir, state, currentRun.runId, currentIsGate, validateCanonical);
+  const entries = terminalExact.generated
+    ? authoritativeEntries(state).filter((entry) => entry.nodeId !== currentNode)
+    : undefined;
+  const projectionErrors = canonicalProjectionErrors(dir, state, validateCanonical, { entries });
+
   // --strict: validate every visited history run with exact selected-run authority.
   if (strict) {
     const chainErrors = sessionAuthorityErrors(state);
-    for (const entry of strictHistoryEntries(state)) {
+    for (const entry of authoritativeEntries(state, { includeCurrent: false })) {
       const nodeId = entry.nodeId;
+      if (terminalExact.generated && nodeId === currentNode && entry.runId === currentRun.runId) continue;
       const exact = resolveHistoryHandshake(dir, entry, `--strict chain validation for ${nodeId}`);
       if (exact.error) {
         chainErrors.push(exact.error);
         continue;
       }
-      const hsErrors = collectHandshakeSchemaReasons(dir, template, nodeId, exact.path, exact.data);
+      const hsErrors = collectHandshakeSchemaReasons(state, template, nodeId, exact.path, exact.data);
       for (const e of hsErrors) {
         chainErrors.push(`${nodeId}/${entry.runId}: ${e}`);
       }
     }
-    chainErrors.push(...canonicalProjectionErrors(dir, state, canonicalProjectionValidator(dir, template)));
+    chainErrors.push(...projectionErrors);
     if (chainErrors.length > 0) {
       console.log(JSON.stringify({
         finalized: false,
@@ -1821,35 +1808,14 @@ export function cmdFinalize(args) {
   }
 
   const handshakePath = join(dir, "nodes", currentNode, "handshake.json");
-  let terminalExact = resolveExactRunHandshake(dir, currentNode, currentRun.runId);
-  if ((terminalExact.missing || !existsSync(terminalExact.path || "")) && !existsSync(handshakePath)) {
-    const terminalNodeType = template.nodeTypes?.[currentNode];
-    if (terminalNodeType === "gate" || currentNode === "gate" || currentNode.startsWith("gate-")) {
-      mkdirSync(join(dir, "nodes", currentNode, currentRun.runId), { recursive: true });
-      const autoHandshake = {
-        nodeId: currentNode,
-        nodeType: "gate",
-        runId: currentRun.runId,
-        status: "completed",
-        verdict: "PASS",
-        summary: `Terminal gate finalized (auto-created)`,
-        timestamp: new Date().toISOString(),
-        artifacts: [],
-        findings: null,
-      };
-      atomicWriteSync(terminalExact.path, JSON.stringify(autoHandshake, null, 2) + "\n");
-      atomicWriteSync(handshakePath, JSON.stringify(autoHandshake, null, 2) + "\n");
-      terminalExact = resolveExactRunHandshake(dir, currentNode, currentRun.runId);
-    }
-  }
-  if (terminalExact.error || terminalExact.missing || !existsSync(terminalExact.path || "")) {
+  if (terminalExact.error || terminalExact.missing) {
     console.log(JSON.stringify({
       finalized: false,
       error: terminalExact.error || `terminal exact handshake missing for '${currentNode}' run '${currentRun.runId}'`,
     }));
     return;
   }
-  if (!existsSync(handshakePath)) {
+  if (!terminalExact.generated && !existsSync(handshakePath)) {
     console.log(JSON.stringify({
       finalized: false,
       error: `terminal node '${currentNode}' canonical handshake.json not found — complete the node before finalizing`,
@@ -1872,7 +1838,6 @@ export function cmdFinalize(args) {
     softEvidence: !!template.softEvidence,
     baseDir: handshakeValidationBaseDir(terminalExact.path, hsData),
   });
-  const projectionErrors = canonicalProjectionErrors(dir, state, canonicalProjectionValidator(dir, template));
   const terminalErrors = [
     ...terminalValidation.errors,
     ...collectHandshakeStructuredReasons(dir, currentNode, terminalExact.path, hsData),
@@ -1902,6 +1867,15 @@ export function cmdFinalize(args) {
         finalized: false,
         error: `terminal gate verdict is '${terminalVerdict}', expected PASS`,
       }));
+      return;
+    }
+  }
+
+  if (terminalExact.generated) {
+    try {
+      writeHandshakePair(handshakePath, hsData);
+    } catch (error) {
+      console.log(JSON.stringify({ finalized: false, error: `could not write terminal handshake: ${error.message}` }));
       return;
     }
   }

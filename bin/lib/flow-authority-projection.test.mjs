@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertSealedProjection, completeLoopbackFlow } from "./flow-projection.test-helpers.mjs";
 
 const TMPBASE = mkdtempSync(join(homedir(), ".opc", "sessions", "opc-projection-"));
 const HARNESS = join(dirname(fileURLToPath(import.meta.url)), "..", "opc-harness.mjs");
@@ -187,6 +188,44 @@ describe("canonical projection authority", () => {
     assert.equal(exact.runId, "run_2");
     assert.ok(canonical.artifacts.every((a) => a.path.startsWith("run_2/")));
     assert.ok(exact.artifacts.every((a) => !a.path.startsWith("run_2/")));
+  });
+
+  for (const scope of ["node", "run", "both"]) {
+    test(`build-verify finalizes after three runs with ${scope}-scoped artifacts`, () => {
+      completeLoopbackFlow(HARNESS, join(TMPBASE, `loopback-${scope}`), scope);
+    });
+  }
+
+  test("projection distinguishes node-level and run-level copies of the same file", () => {
+    const dir = join(TMPBASE, "same-name");
+    writeState(dir);
+    const nodeDir = join(dir, "nodes", "build");
+    const runDir = join(nodeDir, "run_1");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(nodeDir, "build-brief.md"), "node brief");
+    writeFileSync(join(runDir, "build-brief.md"), "run brief");
+    assertSealedProjection(HARNESS, dir, "build", "run_1");
+
+    const canonicalPath = join(nodeDir, "handshake.json");
+    const canonical = JSON.parse(readFileSync(canonicalPath, "utf8"));
+    canonical.artifacts = canonical.artifacts.map((artifact) => ({ ...artifact, path: "build-brief.md" }));
+    writeFileSync(canonicalPath, JSON.stringify(canonical));
+    const result = runHarness("validate-chain", ["--dir", dir]);
+    assert.equal(result.valid, false, JSON.stringify(result));
+    assert.match(result.errors.join("\n"), /not exact-run projection/);
+  });
+
+  test("seal rejects an artifact with a second run prefix before writing either handshake", () => {
+    const dir = join(TMPBASE, "nested-run");
+    writeState(dir);
+    const runDir = join(dir, "nodes", "build", "run_1");
+    mkdirSync(join(runDir, "run_2"), { recursive: true });
+    writeFileSync(join(runDir, "run_2", "output.md"), "wrong run");
+    const result = runHarness("seal", ["--node", "build", "--dir", dir]);
+    assert.equal(result.sealed, false, JSON.stringify(result));
+    assert.match(result.validationErrors.join("\n"), /duplicate run_N prefix/);
+    assert.throws(() => readFileSync(join(runDir, "handshake.json")), { code: "ENOENT" });
+    assert.throws(() => readFileSync(join(dirname(runDir), "handshake.json")), { code: "ENOENT" });
   });
 
   test("strict finalize rejects exact terminal run missing evidence policy", () => {

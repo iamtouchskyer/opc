@@ -42,7 +42,8 @@ import {
   collectTestEvidenceProvenanceReasons,
   collectTestResultReasons,
 } from "./test-result-gate.mjs";
-import { loadTestCommandSpec, testCommandHash } from "./test-command-execution.mjs";
+import { testEvidenceContext } from "./test-command-source.mjs";
+import { writeHandshakePair } from "./flow-handshake-write.mjs";
 import {
   AUTO_MODE_REMINDER,
   readSessionRegistry,
@@ -63,6 +64,9 @@ import {
   resolveExactRunHandshake,
   authoritativeEntries,
   canonicalProjectionErrors,
+  exactArtifactsFromCanonical,
+  handshakeProjectionErrors,
+  NODE_LEVEL_ARTIFACTS,
 } from "./flow-evidence.mjs";
 
 // ─── route ──────────────────────────────────────────────────────
@@ -590,6 +594,8 @@ export function validateHandshakeData(data, opts = {}) {
     }
   }
 
+  if (opts.recordedSkip) return { errors, warnings };
+
   if (opts.checkEvidence && data.nodeType === "execute" && data.status === "completed") {
     const hasEvidence = Array.isArray(data.artifacts) &&
       data.artifacts.some((a) => EVIDENCE_TYPES.has(a.type));
@@ -1006,20 +1012,6 @@ export function cmdValidate(args) {
 // ─── seal ──────────────────────────────────────────────────────
 // Auto-scan a node's run directory and generate handshake.json from found artifacts.
 
-function testEvidenceContext(dir, handshake) {
-  const sourceNode = handshake?.testEvidenceProvenance?.sourceNode;
-  if (!sourceNode) return {};
-  const sourceRunId = handshake?.testEvidenceProvenance?.sourceRunId;
-  if (!/^run_\d+$/.test(sourceRunId || "")) return {};
-  const spec = loadTestCommandSpec(dir, sourceNode, sourceRunId);
-  if (!spec) return {};
-  return {
-    expectedCommandHash: testCommandHash(spec.testCommand),
-    expectedSourcePlanHash: spec.sourcePlanHash,
-    allowVacuousChecks: spec.allowVacuousChecks,
-  };
-}
-
 export function collectFilesRecursive(root, prefix = "") {
   const out = [];
   let entries = [];
@@ -1059,7 +1051,7 @@ export function classifyArtifact(relPath, nodeType) {
 export function scanNodeArtifacts(nodeDir, runDir, nodeType) {
   const runId = basename(runDir);
   const files = collectFilesRecursive(runDir).map((file) => `${runId}/${file}`);
-  for (const nodeLevel of ["build-brief.md", "test-plan.md", "test-execution.json"]) {
+  for (const nodeLevel of NODE_LEVEL_ARTIFACTS) {
     if (existsSync(join(nodeDir, nodeLevel))) files.push(nodeLevel);
   }
   return files
@@ -1144,30 +1136,6 @@ function preserveHarnessTestEvidence(target, existing) {
   }
 }
 
-const NODE_LEVEL_SEAL_ARTIFACTS = new Set([
-  "build-brief.md",
-  "test-plan.md",
-  "test-execution.json",
-]);
-
-function exactArtifactPathFromCanonical(path, runId) {
-  if (typeof path !== "string") return path;
-  if (path.startsWith(`${runId}/`)) return path.slice(runId.length + 1);
-  if (NODE_LEVEL_SEAL_ARTIFACTS.has(path)) return `../${path}`;
-  return path;
-}
-
-function exactHandshakeFromCanonical(handshake, runId) {
-  const exact = JSON.parse(JSON.stringify(handshake));
-  if (Array.isArray(exact.artifacts)) {
-    exact.artifacts = exact.artifacts.map((artifact) => ({
-      ...artifact,
-      path: exactArtifactPathFromCanonical(artifact.path, runId),
-    }));
-  }
-  return exact;
-}
-
 function isPriorRun(priorRunId, currentRunId) {
   const prior = parseRunOrdinal(priorRunId);
   const current = parseRunOrdinal(currentRunId);
@@ -1175,8 +1143,8 @@ function isPriorRun(priorRunId, currentRunId) {
 }
 
 function staleCanonicalAuthorityErrors(dir, state, template, nodeId, runId) {
-  const authorized = Array.isArray(state.history) &&
-    state.history.some((entry) => (entry?.nodeId || entry?.node) === nodeId && (entry?.runId || entry?.run) === runId);
+  const authorized = authoritativeEntries(state, { includeCurrent: false })
+    .some((entry) => entry.nodeId === nodeId && entry.runId === runId);
   if (!authorized) return [`stale canonical ${nodeId}/${runId} is not recorded in authoritative history`];
   const exact = resolveExactRunHandshake(dir, nodeId, runId);
   if (exact.error) return [`stale canonical ${nodeId}/${runId} exact ${exact.error}`];
@@ -1203,13 +1171,25 @@ export function cmdSeal(args) {
     process.exit(1);
   }
 
-  // Read flow state for template info
   const statePath = join(dir, "flow-state.json");
   if (!existsSync(statePath)) {
     console.log(JSON.stringify({ sealed: false, error: "flow-state.json not found" }));
     return;
   }
 
+  const lock = lockFile(statePath, { command: "seal" });
+  if (!lock.acquired) {
+    console.log(JSON.stringify({ sealed: false, error: "could not acquire lock", holder: lock.holder }));
+    return;
+  }
+  try {
+    sealCurrentRun(args, dir, statePath, nodeId, runOverrideProvided, runOverride);
+  } finally {
+    lock.release();
+  }
+}
+
+function sealCurrentRun(args, dir, statePath, nodeId, runOverrideProvided, runOverride) {
   let state;
   try {
     state = JSON.parse(readFileSync(statePath, "utf8"));
@@ -1394,7 +1374,8 @@ export function cmdSeal(args) {
     checkEvidence: nodeType === "execute",
     baseDir: nodeDir,
   });
-  const exactHandshake = exactHandshakeFromCanonical(handshake, runId);
+  const exactHandshake = { ...handshake, artifacts: exactArtifactsFromCanonical(artifacts, runId) };
+  errors.push(...handshakeProjectionErrors(handshake, exactHandshake, runId));
   const exactValidation = validateHandshakeData(exactHandshake, {
     checkEvidence: nodeType === "execute",
     baseDir: runDir,
@@ -1434,6 +1415,7 @@ export function cmdSeal(args) {
       const parsed = parsedJsonArtifacts.get(art.path);
       if (!parsed) continue;
       errors.push(...collectTestEvidenceProvenanceReasons(handshake, {
+        ...evidenceContext,
         sessionDir: dir,
         artifact: art,
         artifactHash: createHash("sha256").update(parsed.text).digest("hex"),
@@ -1462,8 +1444,12 @@ export function cmdSeal(args) {
     }));
     return;
   }
-  atomicWriteSync(selectedRunHandshakePath, JSON.stringify(exactHandshake, null, 2) + "\n");
-  atomicWriteSync(handshakePath, JSON.stringify(handshake, null, 2) + "\n");
+  try {
+    writeHandshakePair(handshakePath, handshake, exactHandshake);
+  } catch (error) {
+    console.log(JSON.stringify({ sealed: false, handshakePath, validationErrors: [error.message], warnings }));
+    return;
+  }
 
   for (const w of warnings) console.error(`⚠️  ${w}`);
 

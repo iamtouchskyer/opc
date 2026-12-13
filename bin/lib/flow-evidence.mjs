@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "fs";
 import { isAbsolute, join } from "path";
+import { compareRunIds } from "./run-id.mjs";
 import { resolveCurrentRun } from "./runaway-guard.mjs";
 
 export function isRunId(value) {
@@ -97,15 +98,19 @@ export function authoritativeEntries(state, { includeCurrent = true } = {}) {
   const add = (entry) => {
     const nodeId = entry?.nodeId || entry?.node;
     const runId = entry?.runId || entry?.run;
-    if (typeof nodeId !== "string" || nodeId.length === 0 || !isRunId(runId)) return false;
+    if (typeof nodeId !== "string" || nodeId.length === 0 || !isRunId(runId)) return;
     const key = `${nodeId}\0${runId}`;
-    if (seen.has(key)) return true;
+    if (seen.has(key)) return;
     entries.push({ nodeId, runId });
     seen.add(key);
-    return true;
   };
 
-  if (state?.entryNode) add({ nodeId: state.entryNode, runId: "run_1" });
+  // Older states omit flowStartedAt. A first transition to another node still records that the entry ran.
+  const first = state?.history?.[0];
+  const firstNode = first?.nodeId || first?.node || state?.currentNode;
+  if (state?.entryNode && (Number.isFinite(Date.parse(state.flowStartedAt)) || !first || firstNode !== state.entryNode)) {
+    add({ nodeId: state.entryNode, runId: "run_1" });
+  }
   for (const entry of state?.history || []) add(entry);
   if (includeCurrent) {
     const current = resolveCurrentRun(state);
@@ -115,20 +120,39 @@ export function authoritativeEntries(state, { includeCurrent = true } = {}) {
 }
 
 export function latestAuthoritativeRunByNode(state) {
-  const map = new Map();
-  for (const entry of authoritativeEntries(state)) map.set(entry.nodeId, entry.runId);
-  return map;
+  return latestRunByNode(authoritativeEntries(state));
+}
+
+function latestRunByNode(entries) {
+  const runs = new Map();
+  for (const { nodeId, runId } of entries) {
+    const previous = runs.get(nodeId);
+    if (!previous || compareRunIds(runId, previous) > 0) runs.set(nodeId, runId);
+  }
+  return runs;
 }
 
 export function expectedRunForNode(state, nodeId) {
   return latestAuthoritativeRunByNode(state).get(nodeId) || null;
 }
 
+export function isRecordedSkip(state, template, handshake) {
+  if (handshake.skipped !== true || handshake.status !== "completed" || handshake.verdict !== null ||
+      !Array.isArray(handshake.artifacts) || handshake.artifacts.length !== 0) return false;
+  const { nodeId, runId } = handshake;
+  const history = state.history || [];
+  const index = history.findIndex((entry) => (entry?.nodeId || entry?.node) === nodeId && (entry?.runId || entry?.run) === runId);
+  if (index < 0 && (state.entryNode !== nodeId || runId !== "run_1")) return false;
+  const next = history[index + 1];
+  const nextNode = next?.nodeId || next?.node;
+  return next?.skipped === true && !!nextNode && nextNode === template?.edges?.[nodeId]?.PASS;
+}
+
 export function canonicalHandshakePath(dir, nodeId) {
   return join(dir, "nodes", nodeId, "handshake.json");
 }
 
-const NODE_LEVEL_ARTIFACTS = new Set([
+export const NODE_LEVEL_ARTIFACTS = new Set([
   "build-brief.md",
   "test-plan.md",
   "test-execution.json",
@@ -141,25 +165,26 @@ function stableJson(value) {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
 }
 
-function canonicalArtifactPath(path, runId, context = {}) {
-  if (typeof path !== "string") return path;
-  let normalized = path;
-  while (normalized.startsWith("../")) normalized = normalized.slice(3);
-  if (/^run_\d+\//.test(normalized)) return normalized;
-  if (NODE_LEVEL_ARTIFACTS.has(normalized)) {
-    const nodePath = context.nodeDir ? join(context.nodeDir, normalized) : null;
-    const runPath = context.runDir ? join(context.runDir, normalized) : null;
-    if (nodePath && existsSync(nodePath) && (!runPath || !existsSync(runPath))) return normalized;
-  }
-  if (normalized.startsWith("/") || normalized.startsWith("./")) return normalized;
-  return `${runId}/${normalized}`;
+function canonicalArtifactPath(exactPath, runId) {
+  return exactPath.startsWith("../") ? exactPath.slice(3) : `${runId}/${exactPath}`;
+}
+
+export function canonicalArtifactsFromExact(artifacts, runId) {
+  return artifacts.map((artifact) => ({ ...artifact, path: canonicalArtifactPath(artifact.path, runId) }));
+}
+
+export function exactArtifactsFromCanonical(artifacts, runId) {
+  return artifacts.map((artifact) => ({
+    ...artifact,
+    path: NODE_LEVEL_ARTIFACTS.has(artifact.path) ? `../${artifact.path}` : artifact.path.slice(runId.length + 1),
+  }));
 }
 
 function artifactPathSegments(path) {
   return String(path).split(/[\\/]+/);
 }
 
-function validateExactArtifactPath(path, runId) {
+function validateExactArtifactPath(path) {
   if (typeof path !== "string" || path.length === 0) return "path missing or invalid";
   if (path.includes("\0") || isAbsolute(path) || path.startsWith("./")) return `path '${path}' must be a clean relative path`;
   const segments = artifactPathSegments(path);
@@ -180,10 +205,8 @@ function validateCanonicalArtifactPath(path, runId) {
   const prefix = `${runId}/`;
   if (!path.startsWith(prefix)) return `canonical artifact path '${path}' must start with '${prefix}'`;
   const rest = path.slice(prefix.length);
-  if (!rest || rest.startsWith("./") || artifactPathSegments(rest).includes("..")) {
-    return `canonical artifact path '${path}' has invalid run-relative suffix`;
-  }
   if (/^run_\d+\//.test(rest)) return `canonical artifact path '${path}' has duplicate run_N prefix`;
+  if (validateExactArtifactPath(rest)) return `canonical artifact path '${path}' has invalid run-relative suffix`;
   return null;
 }
 
@@ -198,21 +221,11 @@ function artifactPathErrors(handshake, runId, kind) {
   return errors;
 }
 
-function normalizeProjection(value, runId, key = "", context = {}) {
-  if (Array.isArray(value)) {
-    const items = value.map((item) => normalizeProjection(item, runId, "", context));
-    return key === "artifacts" ? items.sort((a, b) => stableJson(a).localeCompare(stableJson(b))) : items;
-  }
-  if (!isPlainObject(value)) return value;
-  const out = {};
-  for (const k of Object.keys(value).sort()) {
-    out[k] = normalizeProjection(value[k], runId, k, context);
-  }
-  if (key === "" && Array.isArray(out.artifacts)) {
-    out.artifacts = normalizeProjection(out.artifacts, runId, "artifacts", context);
-  }
-  if (Object.hasOwn(out, "path")) out.path = canonicalArtifactPath(out.path, runId, context);
-  return out;
+function sortedArtifacts(handshake, projectPath = (path) => path) {
+  if (!Array.isArray(handshake.artifacts)) return handshake;
+  const artifacts = handshake.artifacts.map((artifact) => ({ ...artifact, path: projectPath(artifact.path) }));
+  artifacts.sort((a, b) => stableJson(a).localeCompare(stableJson(b)));
+  return { ...handshake, artifacts };
 }
 
 function firstProjectionDiff(canonical, exact, path = "$") {
@@ -239,10 +252,19 @@ function firstProjectionDiff(canonical, exact, path = "$") {
   return `${path}: object mismatch`;
 }
 
+export function handshakeProjectionErrors(canonical, exact, runId, paths = {}) {
+  const errors = [...artifactPathErrors(canonical, runId, "canonical"), ...artifactPathErrors(exact, runId, "exact")];
+  if (errors.length > 0) return errors;
+  const diff = firstProjectionDiff(sortedArtifacts(canonical), sortedArtifacts(exact, (path) => canonicalArtifactPath(path, runId)));
+  if (!diff) return [];
+  const { canonicalPath = "handshake.json", exactPath = `${runId}/handshake.json` } = paths;
+  return [`canonical ${canonicalPath} is not exact-run projection of ${exactPath}: ${diff}`];
+}
+
 export function canonicalProjectionErrors(dir, state, validateCanonical = null, options = {}) {
   const errors = [];
   const entries = options.entries
-    ? new Map(options.entries.map((entry) => [entry.nodeId, entry.runId]))
+    ? latestRunByNode(options.entries)
     : latestAuthoritativeRunByNode(state);
   for (const [nodeId, runId] of entries) {
     const path = canonicalHandshakePath(dir, nodeId);
@@ -269,16 +291,8 @@ export function canonicalProjectionErrors(dir, state, validateCanonical = null, 
       const schemaErrors = validateCanonical(parsed.data, path, nodeId, runId);
       errors.push(...schemaErrors.map((error) => `${nodeId}/${runId}: canonical ${error}`));
     }
-    errors.push(...artifactPathErrors(parsed.data, runId, "canonical").map((error) => `${nodeId}/${runId}: ${error}`));
-    errors.push(...artifactPathErrors(exact.data, runId, "exact").map((error) => `${nodeId}/${runId}: ${error}`));
-    const nodeDir = join(dir, "nodes", nodeId);
-    const context = { nodeDir, runDir: join(nodeDir, runId) };
-    const canonicalProjection = normalizeProjection(parsed.data, runId, "", context);
-    const exactProjection = normalizeProjection(exact.data, runId, "", context);
-    const diff = firstProjectionDiff(canonicalProjection, exactProjection);
-    if (diff) {
-      errors.push(`${nodeId}/${runId}: canonical ${path} is not exact-run projection of ${exact.path}: ${diff}`);
-    }
+    errors.push(...handshakeProjectionErrors(parsed.data, exact.data, runId, { canonicalPath: path, exactPath: exact.path })
+      .map((error) => `${nodeId}/${runId}: ${error}`));
   }
   return errors;
 }
