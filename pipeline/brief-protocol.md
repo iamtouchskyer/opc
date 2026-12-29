@@ -67,15 +67,27 @@ If DI extension provided `design-tokens.json`, reference those values directly. 
 
 ### 4. Component Inventory (mandatory — polished/delightful tiers; optional — functional tier)
 
-For UI tasks: each page/component's structure, interaction behavior, and mock data with concrete values.
+For UI tasks, describe the structure, interaction, and representative data for
+each affected page or component. Start from the first decision or action in
+`acceptance-criteria.md`. Describe what the edit preserves, then translate that
+task into layout, emphasis, and observable checks. Use the existing project's
+patterns and tokens as the baseline for layout-only edits.
 
-For backend/CLI tasks: replace with **API/Data Contract** — endpoint signatures, request/response shapes, error codes.
+For example, a layout edit to a comparison report can use these brief entries.
 
 ```markdown
 ## Component Inventory
-- Dashboard: 4 cards showing KPI (¥126,560 revenue, 8,846 visits, 2.3% bounce rate, 4:32 avg session)
-- Chart: line chart with 12 monthly data points (Jan: 45000, Feb: 52000, ...)
+- Report overview: Help readers compare difficulty and choose which problem set to try first.
+- Difficulty chart: Use a shared 1–10 scale. Keep each problem-set name and its average in the same row. Open the corresponding per-problem scores from the row.
+- Layout scope: Preserve existing wording, scores, and theme. Give the difficulty chart the first content position and omit decorative badges above it.
+
+## Constraints
+- Verify at 1280px and 390px. Use a fixture with “Summer Mathematics Program Sample Set 2026” rated 6.4 and “West Coast Sample Set 2025” rated 7.1.
+- When a name wraps at 390px, its average remains aligned to the same row. Activating that row opens the matching per-problem scores.
 ```
+
+For backend and CLI tasks, use **API/Data Contract** for endpoint signatures,
+request and response shapes, and error codes.
 
 Or for functional tier:
 ```markdown
